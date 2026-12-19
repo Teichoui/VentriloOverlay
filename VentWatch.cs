@@ -278,7 +278,7 @@ sealed class VentWatch : IDisposable
         }
 
         bool noOverlap = _channelNames.Count > 0 && names.Count > 0 && !names.Any(_channelNames.Contains);
-        bool quiet = noOverlap;
+        bool quiet = noOverlap && unread == 0;
 
         if (_channelReady && !quiet)
         {
@@ -305,7 +305,7 @@ sealed class VentWatch : IDisposable
             }
         }
 
-        if (quiet || !_channelReady)
+        if ((quiet && unread == 0) || !_channelReady)
         {
             _channelNames = names;
             _channelMiss.Clear();
