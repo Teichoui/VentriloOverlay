@@ -72,26 +72,14 @@ static class Program
         if (!ok)
             Console.Error.WriteLine("selftest dots: " + string.Join(", ", speaking.Select(d => $"{d.X},{d.Y}")));
 
-        var mates = new List<SpeakerScan.Dot>
+        if (!ChannelGapExcluded())
         {
-            new(60, 100, 11, 11, true),
-            new(60, 131, 11, 11, false),
-            new(60, 300, 11, 11, false),
-            new(60, 331, 11, 11, true),
-        };
-        // Same helper the live scan uses: a wide gap means a new channel.
-        int pitch = 31;
-        int limit = (int)(pitch * 1.5);
-        var ordered = mates.OrderBy(d => d.Y).ToList();
-        int me = ordered.FindIndex(d => d.Y == 331);
-        int start = me;
-        while (start > 0 && ordered[start].Y - ordered[start - 1].Y <= limit) start--;
-        int end = me;
-        while (end + 1 < ordered.Count && ordered[end + 1].Y - ordered[end].Y <= limit) end++;
-        var mine = ordered.GetRange(start, end - start + 1).Where(d => d.Speaking).ToList();
-        if (mine.Count != 1 || mine[0].Y != 331)
+            Console.Error.WriteLine("selftest channel: a speaker 48px away was treated as the same channel");
+            ok = false;
+        }
+        if (!ChannelMateIncluded())
         {
-            Console.Error.WriteLine("selftest channel: " + string.Join(", ", mine.Select(d => d.Y)));
+            Console.Error.WriteLine("selftest channel: a speaker one row away was dropped");
             ok = false;
         }
 
@@ -102,6 +90,63 @@ static class Program
             ok = false;
         }
         return ok;
+    }
+
+    static bool ChannelGapExcluded()
+    {
+        var pixels = ChannelFrame(speakerY: 248);
+        return SpeakerScan.TryCurrentChannelSpeakers(pixels, 320, 360, 320 * 4, 280, out var speakers) && speakers.Count == 0;
+    }
+
+    static bool ChannelMateIncluded()
+    {
+        var pixels = ChannelFrame(speakerY: 231);
+        return SpeakerScan.TryCurrentChannelSpeakers(pixels, 320, 360, 320 * 4, 280, out var speakers)
+            && speakers.Count == 1
+            && Math.Abs(speakers[0].Y - 231) <= 3;
+    }
+
+    static byte[] ChannelFrame(int speakerY)
+    {
+        const int w = 320;
+        const int h = 360;
+        var pixels = new byte[w * h * 4];
+        for (int i = 0; i < pixels.Length; i += 4)
+        {
+            pixels[i] = 18;
+            pixels[i + 1] = 20;
+            pixels[i + 2] = 24;
+            pixels[i + 3] = 255;
+        }
+
+        void Dot(int cx, int cy, byte b, byte g, byte r)
+        {
+            for (int y = cy - 6; y <= cy + 6; y++)
+            for (int x = cx - 6; x <= cx + 6; x++)
+            {
+                int dx = x - cx;
+                int dy = y - cy;
+                if (dx * dx + dy * dy > 28) continue;
+                int p = (y * w + x) * 4;
+                pixels[p] = b;
+                pixels[p + 1] = g;
+                pixels[p + 2] = r;
+                pixels[p + 3] = 255;
+            }
+        }
+
+        Dot(60, 200, 120, 120, 120);
+        Dot(60, speakerY, 50, 210, 40);
+        for (int y = 193; y <= 207; y++)
+        for (int x = 140; x <= 168; x++)
+        {
+            int p = (y * w + x) * 4;
+            pixels[p] = 222;
+            pixels[p + 1] = 161;
+            pixels[p + 2] = 78;
+            pixels[p + 3] = 255;
+        }
+        return pixels;
     }
 }
 
@@ -151,8 +196,9 @@ sealed class OverlayForm : Form
             const int WS_EX_NOACTIVATE = 0x08000000;
             const int WS_EX_TOPMOST = 0x00000008;
             const int WS_EX_TOOLWINDOW = 0x00000080;
+            const int WS_EX_LAYERED = 0x00080000;
             var cp = base.CreateParams;
-            cp.ExStyle |= WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+            cp.ExStyle |= WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
             return cp;
         }
     }
@@ -160,7 +206,9 @@ sealed class OverlayForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        RegisterHotKey(Handle, HotkeyId, 0x0002 | 0x0004, 0x56); // Ctrl+Shift+V
+        SetLayeredWindowAttributes(Handle, 0, 255, 0x2);
+        if (!RegisterHotKey(Handle, HotkeyId, 0x0002 | 0x0004, 0x56)) // Ctrl+Shift+V
+            _tray.Text = "Ventrilo overlay (hotkey unavailable)";
         if (_clickThrough) SetClickThrough(true);
         _watch.Start();
         _timer.Start();
@@ -202,10 +250,18 @@ sealed class OverlayForm : Form
             SaveSettings();
             ApplySnap(_shown);
         };
+        var reset = new ToolStripMenuItem("Reset position");
+        reset.Click += (_, _) =>
+        {
+            var area = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
+            Location = new Point(area.Left + 48, area.Top + 48);
+            SaveSettings();
+        };
         var exit = new ToolStripMenuItem("Exit");
         exit.Click += (_, _) => Close();
         _menu.Items.Add(click);
         _menu.Items.Add(hide);
+        _menu.Items.Add(reset);
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(exit);
         ContextMenuStrip = _menu;
@@ -262,7 +318,7 @@ sealed class OverlayForm : Form
     void ApplySnap(WatchSnap snap)
     {
         var notices = snap.Notices ?? [];
-        bool quiet = snap.Names.Length == 0 && notices.Length == 0;
+        bool quiet = snap.Names.Length == 0 && notices.Length == 0 && string.IsNullOrWhiteSpace(snap.Detail);
         if (_hideWhenQuiet && snap.Phase == WatchPhase.Watching && quiet)
         {
             if (Visible) Hide();
@@ -274,7 +330,9 @@ sealed class OverlayForm : Form
         int height;
         if (quiet)
         {
-            var text = snap.Phase == WatchPhase.Watching ? "No one talking" : snap.Detail;
+            var text = !string.IsNullOrWhiteSpace(snap.Detail)
+                ? snap.Detail
+                : snap.Phase == WatchPhase.Watching ? "No one talking" : snap.Detail;
             width = Math.Clamp(TextRenderer.MeasureText(text, _statusFont).Width + 36, 200, 520);
             height = 40;
         }
@@ -311,10 +369,10 @@ sealed class OverlayForm : Form
         var notices = _shown.Notices ?? [];
         if (names.Length == 0 && notices.Length == 0)
         {
-            string text = _shown.Phase == WatchPhase.Watching
-                ? "No one talking"
-                : (string.IsNullOrWhiteSpace(_shown.Detail) ? "Waiting for Ventrilo" : _shown.Detail);
-            var color = _shown.Phase == WatchPhase.Watching
+            string text = !string.IsNullOrWhiteSpace(_shown.Detail)
+                ? _shown.Detail
+                : _shown.Phase == WatchPhase.Watching ? "No one talking" : "Waiting for Ventrilo";
+            var color = _shown.Phase == WatchPhase.Watching && string.IsNullOrWhiteSpace(_shown.Detail)
                 ? Color.FromArgb(150, 158, 172)
                 : Color.FromArgb(232, 176, 96);
             TextRenderer.DrawText(g, text, _statusFont, new Rectangle(12, 0, Width - 20, Height), color,
@@ -401,10 +459,12 @@ sealed class OverlayForm : Form
         {
             const int GWL_EXSTYLE = -20;
             const int WS_EX_TRANSPARENT = 0x20;
+            const int WS_EX_LAYERED = 0x00080000;
             var ex = GetWindowLongPtr(Handle, GWL_EXSTYLE);
-            long value = ex.ToInt64();
+            long value = ex.ToInt64() | WS_EX_LAYERED;
             value = on ? value | WS_EX_TRANSPARENT : value & ~WS_EX_TRANSPARENT;
             SetWindowLongPtr(Handle, GWL_EXSTYLE, new IntPtr(value));
+            SetLayeredWindowAttributes(Handle, 0, 255, 0x2);
         }
         if (_menu.Items[0] is ToolStripMenuItem item && item.Checked != on)
             item.Checked = on;
@@ -424,7 +484,8 @@ sealed class OverlayForm : Form
             var root = doc.RootElement;
             int x = root.GetProperty("x").GetInt32();
             int y = root.GetProperty("y").GetInt32();
-            Location = new Point(x, y);
+            var saved = new Point(x, y);
+            Location = OnScreen(saved) ? saved : Location;
             if (root.TryGetProperty("clickThrough", out var click)) _clickThrough = click.GetBoolean();
             if (root.TryGetProperty("hideWhenQuiet", out var hide)) _hideWhenQuiet = hide.GetBoolean();
         }
@@ -455,6 +516,12 @@ sealed class OverlayForm : Form
         }
     }
 
+    static bool OnScreen(Point location)
+    {
+        var probe = new Rectangle(location, new Size(40, 20));
+        return Screen.AllScreens.Any(screen => screen.WorkingArea.IntersectsWith(probe));
+    }
+
     static string SettingsPath() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "VentriloOverlay", "settings.json");
 
@@ -469,6 +536,9 @@ sealed class OverlayForm : Form
         path.CloseFigure();
         return path;
     }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint colorKey, byte alpha, uint flags);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool DestroyIcon(IntPtr handle);

@@ -26,9 +26,17 @@ sealed class VentWatch : IDisposable
     WatchSnap _snap = new(WatchPhase.NotRunning, "Looking for Ventrilo…", [], []);
     readonly List<Notice> _notices = [];
     HashSet<string> _channelNames = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, int> _channelMiss = new(StringComparer.OrdinalIgnoreCase);
     string _channelSig = "";
     bool _channelReady;
     DateTime _nextChat = DateTime.MinValue;
+    DateTime _nextChannelScan = DateTime.MinValue;
+    string _forcedChatSig = "";
+    DateTime _splitAt = DateTime.MinValue;
+    int _split;
+    int _splitFrame;
+    IntPtr _splitHwnd;
+    byte[] _frame = [];
     string _selfName = "";
     Thread? _thread;
     volatile bool _stop;
@@ -166,11 +174,20 @@ sealed class VentWatch : IDisposable
 
         var roster = SpeakerScan.ReadRoster(pixels, width, height, stride, scanWidth);
         if (roster.FoundMe)
-            WatchChannel(pixels, width, stride, scanWidth, roster);
+        {
+            var sig = ChannelSignature(pixels, width, stride, scanWidth, roster);
+            if (sig != _forcedChatSig)
+            {
+                _forcedChatSig = sig;
+                _nextChat = DateTime.MinValue;
+            }
+        }
         else
             _tracks.Clear();
 
         WatchChat(pixels, width, height, stride, scanWidth);
+        if (roster.FoundMe)
+            WatchChannel(pixels, width, stride, scanWidth, roster);
 
         if (!roster.FoundMe)
         {
@@ -185,44 +202,60 @@ sealed class VentWatch : IDisposable
         Set(WatchPhase.Watching, "", names);
     }
 
-    void WatchChannel(byte[] pixels, int width, int stride, int scanWidth, SpeakerScan.Roster roster)
+    string ChannelSignature(byte[] pixels, int width, int stride, int scanWidth, SpeakerScan.Roster roster)
     {
-        var members = roster.People
+        var members = ChannelMembers(roster);
+        return string.Join('|', members.Select(p => $"{p.Y}:{HashRow(pixels, width, stride, p, scanWidth)}"));
+    }
+
+    static List<SpeakerScan.Dot> ChannelMembers(SpeakerScan.Roster roster) =>
+        roster.People
             .Where(p => p.Y >= roster.ChannelTop && p.Y <= roster.ChannelBottom && Math.Abs(p.Y - roster.MyY) > 16)
             .ToList();
-        var sig = string.Join(',', members.Select(p => p.Y));
-        if (_channelReady && sig == _channelSig)
+
+    void WatchChannel(byte[] pixels, int width, int stride, int scanWidth, SpeakerScan.Roster roster)
+    {
+        var members = ChannelMembers(roster);
+        var sig = ChannelSignature(pixels, width, stride, scanWidth, roster);
+        if (_channelReady && sig == _channelSig && DateTime.UtcNow < _nextChannelScan)
             return;
 
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var dot in members)
         {
             var name = NameOf(pixels, width, stride, scanWidth, dot);
-            if (name.Length < 2 || IsSelf(name)) continue;
-            names.Add(name);
+            if (name.Length < 2)
+                return;
+            if (!IsSelf(name)) names.Add(name);
         }
-        if (members.Count > 0 && names.Count == 0)
-            return;
 
         if (_channelReady)
         {
             foreach (var name in names)
             {
+                _channelMiss.Remove(name);
                 if (_channelNames.Contains(name)) continue;
                 if (Recent(name, "joined")) continue;
-                AddNotice($"{name} joined your channel");
+                AddNotice($"{name} joined your channel", name, "joined");
             }
-            foreach (var name in _channelNames)
+            foreach (var name in _channelNames.ToList())
             {
                 if (names.Contains(name)) continue;
+                int misses = _channelMiss.TryGetValue(name, out int seen) ? seen + 1 : 1;
+                _channelMiss[name] = misses;
+                if (misses < 2) continue;
+                _channelMiss.Remove(name);
+                _channelNames.Remove(name);
                 if (Recent(name, "left")) continue;
-                AddNotice($"{name} left your channel");
+                AddNotice($"{name} left your channel", name, "left");
             }
         }
 
-        _channelNames = names;
+        foreach (var name in names) _channelNames.Add(name);
+        if (!_channelReady) _channelNames = names;
         _channelSig = sig;
         _channelReady = true;
+        _nextChannelScan = DateTime.UtcNow.AddSeconds(2);
     }
 
     void WatchChat(byte[] pixels, int width, int height, int stride, int scanWidth)
@@ -243,12 +276,16 @@ sealed class VentWatch : IDisposable
             string verb = hit.Joined ? "joined the server" : "left the server";
             var until = when.AddMinutes(5);
             if (until < now.AddSeconds(12)) until = now.AddSeconds(12);
-            recent.Add(new Notice($"{hit.Label}  {name} {verb}", until.ToUniversalTime(), when.ToUniversalTime(), true));
+            recent.Add(new Notice($"{hit.Label}  {name} {verb}", until.ToUniversalTime(), when.ToUniversalTime(), true, name, hit.Joined ? "joined" : "left", DateTime.UtcNow, hit.Key));
         }
 
-        _notices.RemoveAll(n => n.FromChat);
-        foreach (var notice in recent.GroupBy(n => n.Text, StringComparer.OrdinalIgnoreCase).Select(g => g.Last()))
+        foreach (var notice in recent.GroupBy(n => n.Key, StringComparer.OrdinalIgnoreCase).Select(g => g.Last()))
+        {
+            if (_notices.Any(n => n.FromChat && n.Key.Equals(notice.Key, StringComparison.OrdinalIgnoreCase)))
+                continue;
+            _notices.RemoveAll(n => !n.FromChat && n.Name.Equals(notice.Name, StringComparison.OrdinalIgnoreCase) && n.Verb == notice.Verb);
             _notices.Add(notice);
+        }
         TrimNotices();
     }
 
@@ -350,9 +387,10 @@ sealed class VentWatch : IDisposable
 
     bool Recent(string name, string verb) =>
         _notices.Any(n =>
-            n.At > DateTime.UtcNow.AddSeconds(-6) &&
-            n.Text.StartsWith($"{name} {verb}", StringComparison.OrdinalIgnoreCase) &&
-            !n.Text.Contains("your channel", StringComparison.OrdinalIgnoreCase));
+            n.FromChat &&
+            n.Observed > DateTime.UtcNow.AddSeconds(-6) &&
+            n.Verb == verb &&
+            n.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
 
     string NameOf(byte[] pixels, int width, int stride, int scanWidth, SpeakerScan.Dot dot)
     {
@@ -365,11 +403,11 @@ sealed class VentWatch : IDisposable
     bool IsSelf(string name) =>
         _selfName.Length > 0 && name.Equals(_selfName, StringComparison.OrdinalIgnoreCase);
 
-    void AddNotice(string text)
+    void AddNotice(string text, string name, string verb)
     {
         if (_notices.Any(n => !n.FromChat && n.Text.Equals(text, StringComparison.OrdinalIgnoreCase)))
             return;
-        _notices.Add(new Notice(text, DateTime.UtcNow.AddSeconds(45), DateTime.UtcNow, false));
+        _notices.Add(new Notice(text, DateTime.UtcNow.AddSeconds(45), DateTime.UtcNow, false, name, verb, DateTime.UtcNow, text));
         TrimNotices();
     }
 
@@ -400,6 +438,7 @@ sealed class VentWatch : IDisposable
     void ResetRoster()
     {
         _channelNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        _channelMiss.Clear();
         _channelSig = "";
         _channelReady = false;
     }
@@ -426,6 +465,11 @@ sealed class VentWatch : IDisposable
             track.Seen++;
             track.Missing = 0;
             var cropHash = HashRow(pixels, width, stride, dot, scanWidth);
+            if (track.Name.Length > 0 && track.Hash != cropHash)
+            {
+                track.Name = "";
+                track.Seen = 1;
+            }
             if (track.Name.Length == 0 || track.Hash != cropHash)
             {
                 var raw = ReadName(pixels, width, stride, dot, scanWidth);
@@ -434,6 +478,10 @@ sealed class VentWatch : IDisposable
                 {
                     track.Name = snapped;
                     track.Hash = cropHash;
+                }
+                else
+                {
+                    track.Name = "";
                 }
             }
         }
@@ -467,47 +515,39 @@ sealed class VentWatch : IDisposable
         int h = y1 - y0;
         if (w < 8 || h < 8) return "";
 
-        using var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        var bits = bmp.LockBits(new Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.WriteOnly, bmp.PixelFormat);
+        using var ink = new Bitmap(w * 2, h * 2, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        var inkBits = ink.LockBits(new Rectangle(0, 0, ink.Width, ink.Height), System.Drawing.Imaging.ImageLockMode.WriteOnly, ink.PixelFormat);
         try
         {
-            for (int y = 0; y < h; y++)
+            unsafe
             {
-                Marshal.Copy(pixels, (y0 + y) * stride + x0 * 4, bits.Scan0 + y * bits.Stride, w * 4);
+                byte* dst = (byte*)inkBits.Scan0;
+                for (int y = 0; y < h; y++)
+                {
+                    for (int x = 0; x < w; x++)
+                    {
+                        int p = (y0 + y) * stride + (x0 + x) * 4;
+                        byte b = pixels[p], gg = pixels[p + 1], r = pixels[p + 2];
+                        int lum = (r * 3 + gg * 6 + b) / 10;
+                        byte inked = lum > 120 ? (byte)0 : (byte)255;
+                        for (int dy = 0; dy < 2; dy++)
+                        {
+                            byte* row = dst + (y * 2 + dy) * inkBits.Stride + x * 8;
+                            for (int dx = 0; dx < 2; dx++)
+                            {
+                                row[dx * 4] = inked;
+                                row[dx * 4 + 1] = inked;
+                                row[dx * 4 + 2] = inked;
+                                row[dx * 4 + 3] = 255;
+                            }
+                        }
+                    }
+                }
             }
         }
         finally
         {
-            bmp.UnlockBits(bits);
-        }
-
-        using var scaled = new Bitmap(w * 2, h * 2, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(scaled))
-        {
-            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
-            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
-            g.Clear(Color.White);
-            // Invert in a second bitmap so light text becomes dark text on white.
-        }
-
-        using var ink = new Bitmap(w * 2, h * 2, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        using (var g = Graphics.FromImage(ink))
-        {
-            g.Clear(Color.White);
-        }
-        for (int y = 0; y < h; y++)
-        {
-            for (int x = 0; x < w; x++)
-            {
-                int p = (y0 + y) * stride + (x0 + x) * 4;
-                byte b = pixels[p], gg = pixels[p + 1], r = pixels[p + 2];
-                int lum = (r * 3 + gg * 6 + b) / 10;
-                var color = lum > 120 ? Color.Black : Color.White;
-                ink.SetPixel(x * 2, y * 2, color);
-                ink.SetPixel(x * 2 + 1, y * 2, color);
-                ink.SetPixel(x * 2, y * 2 + 1, color);
-                ink.SetPixel(x * 2 + 1, y * 2 + 1, color);
-            }
+            ink.UnlockBits(inkBits);
         }
 
         try
@@ -588,10 +628,14 @@ sealed class VentWatch : IDisposable
         int x1 = Math.Clamp(Math.Min(scanWidth, x0 + 180), x0, width);
         int y = Math.Clamp(dot.Y, 0, Math.Max(0, height - 1));
         int hash = 17;
-        for (int x = x0; x < x1; x += 3)
+        for (int dy = -6; dy <= 6; dy += 3)
         {
-            int p = y * stride + x * 4;
-            hash = hash * 31 + pixels[p + 2];
+            int rowY = Math.Clamp(y + dy, 0, Math.Max(0, height - 1));
+            for (int x = x0; x < x1; x += 2)
+            {
+                int p = rowY * stride + x * 4;
+                hash = hash * 31 + pixels[p] + pixels[p + 1] * 3 + pixels[p + 2] * 5;
+            }
         }
         return hash;
     }
@@ -631,7 +675,8 @@ sealed class VentWatch : IDisposable
         try
         {
             stride = width * 4;
-            pixels = new byte[stride * height];
+            if (_frame.Length != stride * height) _frame = new byte[stride * height];
+            pixels = _frame;
             unsafe
             {
                 byte* src = (byte*)mapped.DataPointer;
@@ -717,6 +762,18 @@ sealed class VentWatch : IDisposable
     }
 
     int ScanWidth(IntPtr hwnd, int frameWidth)
+    {
+        if (hwnd == _splitHwnd && frameWidth == _splitFrame && DateTime.UtcNow < _splitAt && _split > 0)
+            return _split;
+        int split = ReadSplit(hwnd, frameWidth);
+        _splitHwnd = hwnd;
+        _splitFrame = frameWidth;
+        _split = split;
+        _splitAt = DateTime.UtcNow.AddSeconds(2);
+        return split;
+    }
+
+    int ReadSplit(IntPtr hwnd, int frameWidth)
     {
         int split = 440;
         int savedWidth = 0;
@@ -830,7 +887,7 @@ sealed class VentWatch : IDisposable
         [PreserveSig] int GetInterface(ref Guid iid, out IntPtr ppv);
     }
 
-    readonly record struct Notice(string Text, DateTime Until, DateTime At, bool FromChat);
+    readonly record struct Notice(string Text, DateTime Until, DateTime At, bool FromChat, string Name, string Verb, DateTime Observed, string Key);
     readonly record struct ChatHit(string Key, string Name, bool Joined, DateTime? When, string Label);
     static readonly System.Text.RegularExpressions.Regex ChatLine = new(
         @"^(?:(?<time>\d{1,2}[:.]\d{2}(?:\s*(?:AM|PM))?)\s+)?(?<name>.+?)\s*(?<verb>joined|left)\s+the\s+chat\b",

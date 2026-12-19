@@ -53,7 +53,7 @@ static class SpeakerScan
         if (me < 0) return new(false, 0, [], 0, 0);
 
         int pitch = RowPitch(column);
-        int limit = (int)(pitch * 1.5);
+        int limit = Math.Min((int)(pitch * 1.5), 42);
         int start = me;
         while (start > 0 && column[start].Y - column[start - 1].Y <= limit) start--;
         int end = me;
@@ -213,17 +213,18 @@ static class SpeakerScan
 
     static int RowPitch(List<Dot> gray)
     {
-        if (gray.Count < 2) return 28;
+        if (gray.Count < 2) return 31;
         var ys = gray.Select(g => g.Y).OrderBy(y => y).ToArray();
         var gaps = new List<int>();
         for (int i = 1; i < ys.Length; i++)
         {
             int gap = ys[i] - ys[i - 1];
-            if (gap >= 12 && gap <= 48) gaps.Add(gap);
+            // Adjacent names sit about 31px apart. A wider gap is a channel break, not a row.
+            if (gap >= 16 && gap <= 40) gaps.Add(gap);
         }
-        if (gaps.Count == 0) return 28;
+        if (gaps.Count < 2) return 31;
         gaps.Sort();
-        return gaps[gaps.Count / 2];
+        return Math.Min(gaps[gaps.Count / 2], 36);
     }
 
     static bool TryBlob(

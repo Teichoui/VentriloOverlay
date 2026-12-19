@@ -14,7 +14,7 @@ People already in your channel when the overlay starts are not announced.
 
 ## Requirements
 
-- Windows 10 or 11
+- Windows 11. The window capture this app uses is not available on Windows 10.
 - [Ventrilo Client 5](https://www.ventrilo.com/), restored (not minimized). It can sit behind the game.
 - Your name visible in the channel list. Scroll until the You badge is on screen or channel detection stops.
 - The Chat tab visible if you want server join and leave lines.
