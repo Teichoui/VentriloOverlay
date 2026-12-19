@@ -34,6 +34,7 @@ sealed class VentWatch : IDisposable
     string _pendingTitle = "";
     int _titleHits;
     int _partialTries;
+    int _channelScanWidth;
     readonly Dictionary<string, int> _nameHash = new(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<int> _startupUnread = [];
     DateTime _nextChat = DateTime.MinValue;
@@ -313,6 +314,13 @@ sealed class VentWatch : IDisposable
             _titleHits = 0;
         }
 
+        if (_channelReady && title.Length >= 2 && _channelTitle.Length >= 2 && !title.Equals(_channelTitle, StringComparison.OrdinalIgnoreCase) && !moved)
+        {
+            _nextChannelScan = DateTime.UtcNow.AddSeconds(0.4);
+            return;
+        }
+
+        bool geometryChanged = _channelScanWidth > 0 && _channelScanWidth != scanWidth;
         bool noOverlap = _channelNames.Count > 0 && names.Count > 0 && !names.Any(_channelNames.Contains);
         bool quiet = (moved || noOverlap) && unread == 0;
 
@@ -330,6 +338,11 @@ sealed class VentWatch : IDisposable
             {
                 if (names.Contains(name)) continue;
                 if (_nameHash.TryGetValue(name, out int oldHash) && currentHashes.Contains(oldHash))
+                {
+                    _channelMiss.Remove(name);
+                    continue;
+                }
+                if (unread > 0 || geometryChanged)
                 {
                     _channelMiss.Remove(name);
                     continue;
@@ -355,7 +368,9 @@ sealed class VentWatch : IDisposable
         {
             foreach (var name in names) _channelNames.Add(name);
         }
-        if (title.Length >= 2 && (!moved || _titleHits >= 2)) _channelTitle = title;
+        if (title.Length >= 2 && (_channelTitle.Length == 0 || moved || title.Equals(_channelTitle, StringComparison.OrdinalIgnoreCase)))
+            _channelTitle = title;
+        _channelScanWidth = scanWidth;
         if (unread == 0) _partialTries = 0;
         _channelSig = sig;
         _channelReady = true;
@@ -561,6 +576,7 @@ sealed class VentWatch : IDisposable
         _pendingTitle = "";
         _titleHits = 0;
         _partialTries = 0;
+        _channelScanWidth = 0;
     }
 
     void Set(WatchPhase phase, string detail, string[] names)
