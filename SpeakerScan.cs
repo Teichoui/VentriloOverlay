@@ -27,7 +27,7 @@ static class SpeakerScan
     /// </summary>
     public readonly record struct Roster(bool FoundMe, int MyY, Dot[] People, int ChannelTop, int ChannelBottom, bool Clipped);
 
-    public static Roster ReadRoster(byte[] bgra, int width, int height, int stride, int scanWidth)
+    public static Roster ReadRoster(byte[] bgra, int width, int height, int stride, int scanWidth, int dpi = 96)
     {
         var dots = FindAllDots(bgra, width, height, stride, scanWidth);
         if (!TryFindMyRow(bgra, width, height, stride, scanWidth, dots, out int myY, out int myX))
@@ -45,8 +45,8 @@ static class SpeakerScan
         while (end + 1 < column.Count && column[end + 1].Y - column[end].Y <= limit) end++;
 
         int listBottom = height - Math.Max(36, height / 14);
-        int chrome = Math.Max(80, height / 10);
-        bool clipped = column[start].Y < chrome || column[end].Y > listBottom - pitch;
+        int top = ListTop(bgra, width, height, stride, column[start].Y, dpi, pitch);
+        bool clipped = column[start].Y < top || column[end].Y > listBottom - pitch;
         return new(true, column[me].Y, column.ToArray(), column[start].Y - 8, column[end].Y + 8, clipped);
     }
 
@@ -197,6 +197,31 @@ static class SpeakerScan
     static bool IsYouBlue(byte b, byte g, byte r)
     {
         return b is >= 190 and <= 245 && g is >= 130 and <= 200 && r is >= 50 and <= 120 && b > g + 30 && g > r + 40;
+    }
+
+    static int ListTop(byte[] bgra, int width, int height, int stride, int nearY, int dpi, int pitch)
+    {
+        int y = Math.Clamp(nearY, 0, height - 1);
+        for (int x = 2; x <= Math.Min(16, width - 1); x++)
+        {
+            if (!IsListPanel(bgra, stride, x, y)) continue;
+            int panelTop = y;
+            while (panelTop > 0 && IsListPanel(bgra, stride, x, panelTop - 1)) panelTop--;
+            // A title row sits above the first member. Less room than that means the channel is cut off.
+            if (panelTop > 0)
+                return panelTop + pitch;
+        }
+
+        if (dpi <= 0) dpi = 96;
+        return Math.Max(80, (int)Math.Round(110.0 * dpi / 96.0));
+    }
+
+    static bool IsListPanel(byte[] bgra, int stride, int x, int y)
+    {
+        int i = y * stride + x * 4;
+        byte b = bgra[i], g = bgra[i + 1], r = bgra[i + 2];
+        if (r <= 24 && g <= 26 && b <= 30) return true;
+        return b is >= 60 and <= 80 && g is >= 44 and <= 58 && r is >= 24 and <= 40 && b > g + 10;
     }
 
     static int RowPitch(List<Dot> gray)

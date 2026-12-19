@@ -87,6 +87,11 @@ static class Program
             Console.Error.WriteLine("selftest channel: a speaker one row away was dropped");
             ok = false;
         }
+        if (!TallWindowKeepsVisibleChannel())
+        {
+            Console.Error.WriteLine("selftest clip: a visible channel in a tall window was marked clipped");
+            ok = false;
+        }
 
         string snapped = SpeakerScan.SnapToKnown("Art3r", ["Arter", "Alix", "Barnabas"]);
         if (!string.Equals(snapped, "Arter", StringComparison.Ordinal))
@@ -121,6 +126,51 @@ static class Program
         return SpeakerScan.TryCurrentChannelSpeakers(pixels, 320, 360, 320 * 4, 280, out var speakers)
             && speakers.Count == 1
             && Math.Abs(speakers[0].Y - 231) <= 3;
+    }
+
+    static bool TallWindowKeepsVisibleChannel()
+    {
+        const int w = 320;
+        const int h = 1600;
+        var pixels = new byte[w * h * 4];
+        for (int i = 0; i < pixels.Length; i += 4)
+        {
+            pixels[i] = 18;
+            pixels[i + 1] = 20;
+            pixels[i + 2] = 24;
+            pixels[i + 3] = 255;
+        }
+
+        void Dot(int cx, int cy)
+        {
+            for (int y = cy - 6; y <= cy + 6; y++)
+            for (int x = cx - 6; x <= cx + 6; x++)
+            {
+                int dx = x - cx;
+                int dy = y - cy;
+                if (dx * dx + dy * dy > 28) continue;
+                int p = (y * w + x) * 4;
+                pixels[p] = 120;
+                pixels[p + 1] = 120;
+                pixels[p + 2] = 120;
+                pixels[p + 3] = 255;
+            }
+        }
+
+        Dot(60, 140);
+        Dot(60, 171);
+        for (int y = 133; y <= 147; y++)
+        for (int x = 140; x <= 168; x++)
+        {
+            int p = (y * w + x) * 4;
+            pixels[p] = 222;
+            pixels[p + 1] = 161;
+            pixels[p + 2] = 78;
+            pixels[p + 3] = 255;
+        }
+
+        var roster = SpeakerScan.ReadRoster(pixels, w, h, w * 4, 280);
+        return roster.FoundMe && !roster.Clipped;
     }
 
     static byte[] ChannelFrame(int speakerY)
@@ -374,14 +424,24 @@ sealed class OverlayForm : Form
         }
 
         if (Width != width || Height != height)
-        {
             Size = new Size(width, height);
-            var old = Region;
-            using var path = Rounded(new Rectangle(0, 0, width, height), Px(10));
-            Region = new Region(path);
-            old?.Dispose();
-        }
+        ApplyRegion();
         Invalidate();
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        ApplyRegion();
+    }
+
+    void ApplyRegion()
+    {
+        if (Width < 2 || Height < 2) return;
+        var old = Region;
+        using var path = Rounded(new Rectangle(0, 0, Width, Height), Px(10));
+        Region = new Region(path);
+        old?.Dispose();
     }
 
     protected override void OnPaint(PaintEventArgs e)
