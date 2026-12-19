@@ -319,6 +319,13 @@ sealed class VentWatch : IDisposable
             _nextChannelScan = DateTime.UtcNow.AddSeconds(0.4);
             return;
         }
+        if (moved && unread > 0)
+        {
+            _nextChannelScan = DateTime.UtcNow.AddSeconds(0.4);
+            return;
+        }
+        if (unread == 0)
+            _startupUnread.RemoveWhere(hash => !currentHashes.Contains(hash));
 
         bool geometryChanged = _channelScanWidth > 0 && _channelScanWidth != scanWidth;
         bool noOverlap = _channelNames.Count > 0 && names.Count > 0 && !names.Any(_channelNames.Contains);
