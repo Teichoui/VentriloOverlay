@@ -84,30 +84,41 @@ sealed class VentWatch : IDisposable
 
     void Loop()
     {
-        while (!_stop)
+        try
         {
-            try
+            while (!_stop)
             {
-                Tick();
+                try
+                {
+                    Tick();
+                }
+                catch (Exception ex)
+                {
+                    _failStreak++;
+                    if (_failStreak == 1 || _failStreak % 25 == 0)
+                    {
+                        try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "vent-overlay-error.txt"), ex.ToString()); } catch { }
+                    }
+                    Set(WatchPhase.NoCapture, ex.Message, []);
+                    lock (_d3dGate)
+                    {
+                        TearDownCapture();
+                        ReleaseDevice();
+                    }
+                    Thread.Sleep(Math.Min(2000, 200 * _failStreak));
+                    continue;
+                }
+                _failStreak = 0;
+                Thread.Sleep(120);
             }
-            catch (Exception ex)
+        }
+        finally
+        {
+            lock (_d3dGate)
             {
-                _failStreak++;
-                if (_failStreak == 1 || _failStreak % 25 == 0)
-                {
-                    try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "vent-overlay-error.txt"), ex.ToString()); } catch { }
-                }
-                Set(WatchPhase.NoCapture, ex.Message, []);
-                lock (_d3dGate)
-                {
-                    TearDownCapture();
-                    ReleaseDevice();
-                }
-                Thread.Sleep(Math.Min(2000, 200 * _failStreak));
-                continue;
+                TearDownCapture();
+                ReleaseDevice();
             }
-            _failStreak = 0;
-            Thread.Sleep(120);
         }
     }
 
@@ -144,6 +155,7 @@ sealed class VentWatch : IDisposable
         int width = 0, height = 0, stride = 0, scanWidth = 0;
         lock (_d3dGate)
         {
+            if (_stop) return;
             EnsureCapture(hwnd);
             if (_pool == null) return;
             using var frame = _pool.TryGetNextFrame();
@@ -239,6 +251,10 @@ sealed class VentWatch : IDisposable
     {
         var members = ChannelMembers(roster);
         var sig = ChannelSignature(pixels, width, stride, scanWidth, roster);
+        if (!_channelReady && DateTime.UtcNow < _nextChannelScan)
+            return;
+        if (roster.Clipped && DateTime.UtcNow < _nextChannelScan)
+            return;
         if (_channelReady && sig == _channelSig && DateTime.UtcNow < _nextChannelScan)
             return;
 
@@ -255,9 +271,14 @@ sealed class VentWatch : IDisposable
             if (!IsSelf(name)) names.Add(name);
         }
 
+        if (roster.Clipped || (!_channelReady && unread > 0))
+        {
+            _nextChannelScan = DateTime.UtcNow.AddSeconds(0.4);
+            return;
+        }
+
         bool noOverlap = _channelNames.Count > 0 && names.Count > 0 && !names.Any(_channelNames.Contains);
-        bool shiftedEmpty = _channelReady && Math.Abs(roster.MyY - _channelMyY) > 18 && (_channelNames.Count == 0) != (names.Count == 0);
-        bool quiet = roster.Clipped || noOverlap || shiftedEmpty;
+        bool quiet = noOverlap;
 
         if (_channelReady && !quiet)
         {
@@ -394,7 +415,8 @@ sealed class VentWatch : IDisposable
         {
             var match = ChatLine.Match(lines[i].Trim());
             if (!match.Success) continue;
-            var name = SpeakerScan.SnapToKnown(SpeakerScan.Clean(match.Groups["name"].Value), _known);
+            var recognized = SpeakerScan.Clean(match.Groups["name"].Value);
+            var name = SpeakerScan.SnapToKnown(recognized, _known);
             if (name.Length < 2) continue;
             bool joined = match.Groups["verb"].Value.Equals("joined", StringComparison.OrdinalIgnoreCase);
             var clock = match.Groups["time"].Value;
@@ -402,7 +424,7 @@ sealed class VentWatch : IDisposable
             string label = "";
             if (TryChatTime(clock, todayAt >= 0, i > todayAt, now, out var parsed, out label))
                 when = parsed;
-            var key = $"{clock}|{(joined ? "in" : "out")}|{name}";
+            var key = $"{clock}|{(joined ? "in" : "out")}|{recognized}";
             hits.Add(new ChatHit(key, name, joined, when, label));
         }
         return hits;
