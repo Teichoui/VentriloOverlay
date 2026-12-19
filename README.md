@@ -42,6 +42,12 @@ dotnet publish VentriloOverlay.csproj -c Release -r win-x64 --self-contained tru
 
 `dotnet run --project VentriloOverlay.csproj` also works while you are changing it.
 
+The self-test is a windowed program, so PowerShell does not wait for it. Run it with:
+
+```powershell
+Start-Process .\publish\VentriloOverlay.exe -ArgumentList --selftest -Wait -NoNewWindow
+```
+
 ## How it works
 
 Ventrilo 5 does not publish a "who is talking" API. The overlay captures the Ventrilo window and reads the status dots and the chat text. It does not inject into the client.

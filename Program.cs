@@ -5,9 +5,14 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        if (args.Contains("--selftest") || args.Contains("--dump"))
+            AttachToParentConsole();
+
         if (args.Contains("--selftest"))
         {
-            Environment.Exit(SelfTest() ? 0 : 1);
+            bool passed = SelfTest();
+            Console.WriteLine(passed ? "selftest passed" : "selftest failed");
+            Environment.Exit(passed ? 0 : 1);
             return;
         }
 
@@ -91,6 +96,18 @@ static class Program
         }
         return ok;
     }
+
+    static void AttachToParentConsole()
+    {
+        AttachConsole(-1);
+        var stdout = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true };
+        var stderr = new StreamWriter(Console.OpenStandardError()) { AutoFlush = true };
+        Console.SetOut(stdout);
+        Console.SetError(stderr);
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern bool AttachConsole(int processId);
 
     static bool ChannelGapExcluded()
     {
@@ -326,32 +343,37 @@ sealed class OverlayForm : Form
         }
         if (!Visible) Show();
 
-        int width = 220;
+        int width = Px(220);
         int height;
+        int nameRow = Math.Max(Px(28), _nameFont.Height + Px(8));
+        int noticeRow = Math.Max(Px(22), _statusFont.Height + Px(6));
         if (quiet)
         {
             var text = !string.IsNullOrWhiteSpace(snap.Detail)
                 ? snap.Detail
                 : snap.Phase == WatchPhase.Watching ? "No one talking" : snap.Detail;
-            width = Math.Clamp(TextRenderer.MeasureText(text, _statusFont).Width + 36, 200, 520);
-            height = 40;
+            width = Math.Clamp(TextRenderer.MeasureText(text, _statusFont).Width + Px(36), Px(200), Px(520));
+            height = Math.Max(Px(40), _statusFont.Height + Px(16));
         }
         else
         {
             foreach (var name in snap.Names)
-                width = Math.Max(width, TextRenderer.MeasureText(name, _nameFont).Width + 52);
+                width = Math.Max(width, TextRenderer.MeasureText(name, _nameFont).Width + Px(52));
             foreach (var notice in notices)
-                width = Math.Max(width, TextRenderer.MeasureText(notice, _statusFont).Width + 28);
-            width = Math.Clamp(width, 200, 520);
-            height = 12 + snap.Names.Length * 28 + notices.Length * 22;
+                width = Math.Max(width, TextRenderer.MeasureText(notice, _statusFont).Width + Px(28));
+            width = Math.Clamp(width, Px(200), Px(520));
+            height = Px(12) + snap.Names.Length * nameRow + notices.Length * noticeRow;
             if (snap.Names.Length == 0 && !string.IsNullOrWhiteSpace(snap.Detail))
-                height += 22;
+                height += noticeRow;
         }
 
         if (Width != width || Height != height)
         {
             Size = new Size(width, height);
-            Region = new Region(Rounded(new Rectangle(0, 0, width, height), 10));
+            var old = Region;
+            using var path = Rounded(new Rectangle(0, 0, width, height), Px(10));
+            Region = new Region(path);
+            old?.Dispose();
         }
         Invalidate();
     }
@@ -375,34 +397,37 @@ sealed class OverlayForm : Form
             var color = _shown.Phase == WatchPhase.Watching && string.IsNullOrWhiteSpace(_shown.Detail)
                 ? Color.FromArgb(150, 158, 172)
                 : Color.FromArgb(232, 176, 96);
-            TextRenderer.DrawText(g, text, _statusFont, new Rectangle(12, 0, Width - 20, Height), color,
+            TextRenderer.DrawText(g, text, _statusFont, new Rectangle(Px(12), 0, Width - Px(20), Height), color,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             return;
         }
 
-        int y = 8;
+        int y = Px(8);
+        int nameRow = Math.Max(Px(28), _nameFont.Height + Px(8));
+        int noticeRow = Math.Max(Px(22), _statusFont.Height + Px(6));
         if (names.Length == 0 && !string.IsNullOrWhiteSpace(_shown.Detail))
         {
-            TextRenderer.DrawText(g, _shown.Detail, _statusFont, new Rectangle(12, y, Width - 20, 20), Color.FromArgb(232, 176, 96),
+            TextRenderer.DrawText(g, _shown.Detail, _statusFont, new Rectangle(Px(12), y, Width - Px(20), noticeRow), Color.FromArgb(232, 176, 96),
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            y += 22;
+            y += noticeRow;
         }
 
         int alpha = 180 + (int)(60 * Math.Sin(_pulse / 20.0 * Math.PI * 2));
         using var dot = new SolidBrush(Color.FromArgb(alpha, 70, 220, 120));
+        int dotSize = Px(12);
         for (int i = 0; i < names.Length; i++)
         {
-            g.FillEllipse(dot, 12, y + 6, 12, 12);
-            TextRenderer.DrawText(g, names[i], _nameFont, new Rectangle(32, y, Width - 42, 26), Color.White,
+            g.FillEllipse(dot, Px(12), y + (nameRow - dotSize) / 2, dotSize, dotSize);
+            TextRenderer.DrawText(g, names[i], _nameFont, new Rectangle(Px(32), y, Width - Px(42), nameRow), Color.White,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            y += 28;
+            y += nameRow;
         }
 
         foreach (var notice in notices)
         {
-            TextRenderer.DrawText(g, notice, _statusFont, new Rectangle(12, y, Width - 20, 20), Color.FromArgb(150, 196, 255),
+            TextRenderer.DrawText(g, notice, _statusFont, new Rectangle(Px(12), y, Width - Px(20), noticeRow), Color.FromArgb(150, 196, 255),
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            y += 22;
+            y += noticeRow;
         }
     }
 
@@ -521,6 +546,8 @@ sealed class OverlayForm : Form
         var probe = new Rectangle(location, new Size(40, 20));
         return Screen.AllScreens.Any(screen => screen.WorkingArea.IntersectsWith(probe));
     }
+
+    int Px(int value) => (int)Math.Round(value * DeviceDpi / 96.0);
 
     static string SettingsPath() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "VentriloOverlay", "settings.json");

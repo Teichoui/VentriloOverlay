@@ -29,6 +29,8 @@ sealed class VentWatch : IDisposable
     readonly Dictionary<string, int> _channelMiss = new(StringComparer.OrdinalIgnoreCase);
     string _channelSig = "";
     bool _channelReady;
+    int _channelMyY;
+    int _failStreak;
     DateTime _nextChat = DateTime.MinValue;
     DateTime _nextChannelScan = DateTime.MinValue;
     string _forcedChatSig = "";
@@ -72,10 +74,12 @@ sealed class VentWatch : IDisposable
     public void Dispose()
     {
         _stop = true;
-        _thread?.Join(1500);
-        lock (_d3dGate) TearDownCapture();
-        _device?.Dispose();
-        _context?.Dispose();
+        bool stopped = _thread == null || _thread.Join(8000);
+        lock (_d3dGate)
+        {
+            TearDownCapture();
+            if (stopped) ReleaseDevice();
+        }
     }
 
     void Loop()
@@ -88,27 +92,45 @@ sealed class VentWatch : IDisposable
             }
             catch (Exception ex)
             {
-                try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "vent-overlay-error.txt"), ex.ToString()); } catch { }
+                _failStreak++;
+                if (_failStreak == 1 || _failStreak % 25 == 0)
+                {
+                    try { File.WriteAllText(Path.Combine(Path.GetTempPath(), "vent-overlay-error.txt"), ex.ToString()); } catch { }
+                }
                 Set(WatchPhase.NoCapture, ex.Message, []);
-                lock (_d3dGate) TearDownCapture();
+                lock (_d3dGate)
+                {
+                    TearDownCapture();
+                    ReleaseDevice();
+                }
+                Thread.Sleep(Math.Min(2000, 200 * _failStreak));
+                continue;
             }
+            _failStreak = 0;
             Thread.Sleep(120);
         }
     }
 
     void Tick()
     {
-        var proc = Process.GetProcessesByName("Ventrilo").FirstOrDefault(p => p.MainWindowHandle != IntPtr.Zero)
-                   ?? Process.GetProcessesByName("Ventrilo").FirstOrDefault();
-        if (proc == null)
+        var procs = Process.GetProcessesByName("Ventrilo");
+        IntPtr hwnd = IntPtr.Zero;
+        try
+        {
+            var proc = procs.FirstOrDefault(p => p.MainWindowHandle != IntPtr.Zero) ?? procs.FirstOrDefault();
+            if (proc != null) hwnd = proc.MainWindowHandle;
+        }
+        finally
+        {
+            foreach (var proc in procs) proc.Dispose();
+        }
+        if (hwnd == IntPtr.Zero && procs.Length == 0)
         {
             lock (_d3dGate) TearDownCapture();
             ResetRoster();
             Set(WatchPhase.NotRunning, "Open Ventrilo and connect", []);
             return;
         }
-
-        IntPtr hwnd = proc.MainWindowHandle;
         if (hwnd == IntPtr.Zero || IsIconic(hwnd))
         {
             lock (_d3dGate) TearDownCapture();
@@ -221,15 +243,23 @@ sealed class VentWatch : IDisposable
             return;
 
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int unread = 0;
         foreach (var dot in members)
         {
             var name = NameOf(pixels, width, stride, scanWidth, dot);
-            if (name.Length < 2)
-                return;
+            if (name.Length < 1)
+            {
+                unread++;
+                continue;
+            }
             if (!IsSelf(name)) names.Add(name);
         }
 
-        if (_channelReady)
+        bool noOverlap = _channelNames.Count > 0 && names.Count > 0 && !names.Any(_channelNames.Contains);
+        bool shiftedEmpty = _channelReady && Math.Abs(roster.MyY - _channelMyY) > 18 && (_channelNames.Count == 0) != (names.Count == 0);
+        bool quiet = roster.Clipped || noOverlap || shiftedEmpty;
+
+        if (_channelReady && !quiet)
         {
             foreach (var name in names)
             {
@@ -238,24 +268,35 @@ sealed class VentWatch : IDisposable
                 if (Recent(name, "joined")) continue;
                 AddNotice($"{name} joined your channel", name, "joined");
             }
-            foreach (var name in _channelNames.ToList())
+            if (unread == 0)
             {
-                if (names.Contains(name)) continue;
-                int misses = _channelMiss.TryGetValue(name, out int seen) ? seen + 1 : 1;
-                _channelMiss[name] = misses;
-                if (misses < 2) continue;
-                _channelMiss.Remove(name);
-                _channelNames.Remove(name);
-                if (Recent(name, "left")) continue;
-                AddNotice($"{name} left your channel", name, "left");
+                foreach (var name in _channelNames.ToList())
+                {
+                    if (names.Contains(name)) continue;
+                    int misses = _channelMiss.TryGetValue(name, out int seen) ? seen + 1 : 1;
+                    _channelMiss[name] = misses;
+                    if (misses < 2) continue;
+                    _channelMiss.Remove(name);
+                    _channelNames.Remove(name);
+                    if (Recent(name, "left")) continue;
+                    AddNotice($"{name} left your channel", name, "left");
+                }
             }
         }
 
-        foreach (var name in names) _channelNames.Add(name);
-        if (!_channelReady) _channelNames = names;
+        if (quiet || !_channelReady)
+        {
+            _channelNames = names;
+            _channelMiss.Clear();
+        }
+        else
+        {
+            foreach (var name in names) _channelNames.Add(name);
+        }
+        _channelMyY = roster.MyY;
         _channelSig = sig;
         _channelReady = true;
-        _nextChannelScan = DateTime.UtcNow.AddSeconds(2);
+        _nextChannelScan = DateTime.UtcNow.AddSeconds(unread > 0 ? 0.4 : 2);
     }
 
     void WatchChat(byte[] pixels, int width, int height, int stride, int scanWidth)
@@ -353,7 +394,7 @@ sealed class VentWatch : IDisposable
         {
             var match = ChatLine.Match(lines[i].Trim());
             if (!match.Success) continue;
-            var name = SpeakerScan.Clean(match.Groups["name"].Value);
+            var name = SpeakerScan.SnapToKnown(SpeakerScan.Clean(match.Groups["name"].Value), _known);
             if (name.Length < 2) continue;
             bool joined = match.Groups["verb"].Value.Equals("joined", StringComparison.OrdinalIgnoreCase);
             var clock = match.Groups["time"].Value;
@@ -441,6 +482,7 @@ sealed class VentWatch : IDisposable
         _channelMiss.Clear();
         _channelSig = "";
         _channelReady = false;
+        _channelMyY = 0;
     }
 
     void Set(WatchPhase phase, string detail, string[] names)
@@ -503,14 +545,12 @@ sealed class VentWatch : IDisposable
     string ReadName(byte[] pixels, int width, int stride, SpeakerScan.Dot dot, int scanWidth)
     {
         if (_ocr == null) return "";
-        int x0 = Math.Clamp(dot.X + dot.Width, 0, width - 2);
-        int x1 = Math.Clamp(Math.Min(scanWidth, x0 + 280), x0 + 8, width);
-        int y0 = Math.Clamp(dot.Y - 16, 0, width > 0 ? pixels.Length : 0);
-        int y1 = Math.Clamp(dot.Y + 16, y0 + 8, pixels.Length);
-        // y bounds against image height
         int height = stride == 0 ? 0 : pixels.Length / stride;
-        y0 = Math.Clamp(dot.Y - 16, 0, Math.Max(0, height - 8));
-        y1 = Math.Clamp(dot.Y + 16, y0 + 8, height);
+        int x0 = Math.Clamp(dot.X + dot.Width, 0, Math.Max(0, width - 2));
+        if (x0 + 8 > width || height < 8) return "";
+        int x1 = Math.Clamp(Math.Min(scanWidth, x0 + 280), x0 + 8, width);
+        int y0 = Math.Clamp(dot.Y - 16, 0, Math.Max(0, height - 8));
+        int y1 = Math.Clamp(dot.Y + 16, y0 + 8, height);
         int w = x1 - x0;
         int h = y1 - y0;
         if (w < 8 || h < 8) return "";
@@ -569,17 +609,7 @@ sealed class VentWatch : IDisposable
 
     async Task<string[]> RecognizeRows(Bitmap bmp)
     {
-        using var ms = new MemoryStream();
-        bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-        var bytes = ms.ToArray();
-        using var ras = new InMemoryRandomAccessStream();
-        var writer = new DataWriter(ras);
-        writer.WriteBytes(bytes);
-        await writer.StoreAsync();
-        await writer.FlushAsync();
-        ras.Seek(0);
-        var decoder = await BitmapDecoder.CreateAsync(ras);
-        using var soft = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
+        using var soft = ToSoftwareBitmap(bmp);
         var result = await _ocr!.RecognizeAsync(soft);
         var words = new List<(double Y, double X, string Text)>();
         foreach (var line in result.Lines)
@@ -606,19 +636,31 @@ sealed class VentWatch : IDisposable
 
     async Task<string[]> RecognizeLines(Bitmap bmp)
     {
-        using var ms = new MemoryStream();
-        bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
-        var bytes = ms.ToArray();
-        using var ras = new InMemoryRandomAccessStream();
-        var writer = new DataWriter(ras);
-        writer.WriteBytes(bytes);
-        await writer.StoreAsync();
-        await writer.FlushAsync();
-        ras.Seek(0);
-        var decoder = await BitmapDecoder.CreateAsync(ras);
-        using var soft = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
+        using var soft = ToSoftwareBitmap(bmp);
         var result = await _ocr!.RecognizeAsync(soft);
         return result.Lines.Select(line => line.Text).Where(text => !string.IsNullOrWhiteSpace(text)).ToArray();
+    }
+
+    static SoftwareBitmap ToSoftwareBitmap(Bitmap bmp)
+    {
+        var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+        var data = bmp.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        try
+        {
+            int packed = bmp.Width * 4;
+            var bytes = new byte[packed * bmp.Height];
+            for (int y = 0; y < bmp.Height; y++)
+                Marshal.Copy(data.Scan0 + y * data.Stride, bytes, y * packed, packed);
+            var writer = new DataWriter();
+            writer.WriteBytes(bytes);
+            var buffer = writer.DetachBuffer();
+            writer.Dispose();
+            return SoftwareBitmap.CreateCopyFromBuffer(buffer, BitmapPixelFormat.Bgra8, bmp.Width, bmp.Height, BitmapAlphaMode.Premultiplied);
+        }
+        finally
+        {
+            bmp.UnlockBits(data);
+        }
     }
 
     static int HashRow(byte[] pixels, int width, int stride, SpeakerScan.Dot dot, int scanWidth)
@@ -735,7 +777,8 @@ sealed class VentWatch : IDisposable
 
     void EnsureDevice()
     {
-        if (_device != null) return;
+        if (_device != null && !_device.DeviceRemovedReason.Failure) return;
+        if (_device != null) ReleaseDevice();
         var hr = D3D11.D3D11CreateDevice(
             null,
             DriverType.Hardware,
@@ -759,6 +802,15 @@ sealed class VentWatch : IDisposable
         _pool = null;
         _item = null;
         _hwnd = IntPtr.Zero;
+    }
+
+    void ReleaseDevice()
+    {
+        _winrtDevice = null;
+        _context?.Dispose();
+        _context = null;
+        _device?.Dispose();
+        _device = null;
     }
 
     int ScanWidth(IntPtr hwnd, int frameWidth)
