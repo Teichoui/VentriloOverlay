@@ -29,8 +29,13 @@ sealed class VentWatch : IDisposable
     readonly Dictionary<string, int> _channelMiss = new(StringComparer.OrdinalIgnoreCase);
     string _channelSig = "";
     bool _channelReady;
-    int _channelMyY;
     int _failStreak;
+    string _channelTitle = "";
+    string _pendingTitle = "";
+    int _titleHits;
+    int _partialTries;
+    readonly Dictionary<string, int> _nameHash = new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<int> _startupUnread = [];
     DateTime _nextChat = DateTime.MinValue;
     DateTime _nextChannelScan = DateTime.MinValue;
     string _forcedChatSig = "";
@@ -74,7 +79,7 @@ sealed class VentWatch : IDisposable
     public void Dispose()
     {
         _stop = true;
-        bool stopped = _thread == null || _thread.Join(8000);
+        bool stopped = _thread == null || _thread.Join(400);
         lock (_d3dGate)
         {
             TearDownCapture();
@@ -257,28 +262,59 @@ sealed class VentWatch : IDisposable
             return;
         if (_channelReady && sig == _channelSig && DateTime.UtcNow < _nextChannelScan)
             return;
+        if (roster.Clipped)
+        {
+            _nextChannelScan = DateTime.UtcNow.AddSeconds(2);
+            return;
+        }
 
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var currentHashes = new HashSet<int>();
+        var unreadHashes = new HashSet<int>();
         int unread = 0;
         foreach (var dot in members)
         {
+            int hash = HashRow(pixels, width, stride, dot, scanWidth);
+            currentHashes.Add(hash);
             var name = NameOf(pixels, width, stride, scanWidth, dot);
             if (name.Length < 1)
             {
                 unread++;
+                unreadHashes.Add(hash);
                 continue;
             }
-            if (!IsSelf(name)) names.Add(name);
+            if (IsSelf(name)) continue;
+            names.Add(name);
+            _nameHash[name] = hash;
         }
 
-        if (roster.Clipped || (!_channelReady && unread > 0))
+        if (!_channelReady && unread > 0 && _partialTries < 5)
         {
-            _nextChannelScan = DateTime.UtcNow.AddSeconds(0.4);
+            _partialTries++;
+            _nextChannelScan = DateTime.UtcNow.AddSeconds(Math.Min(5, 0.4 * Math.Pow(2, _partialTries - 1)));
             return;
+        }
+        if (!_channelReady && unread > 0)
+        {
+            foreach (int hash in unreadHashes) _startupUnread.Add(hash);
+        }
+
+        string title = TitleKey(ReadChannelTitle(pixels, width, stride, scanWidth, roster));
+        bool moved = false;
+        if (_channelReady && title.Length >= 2 && _channelTitle.Length >= 2 && !title.Equals(_channelTitle, StringComparison.OrdinalIgnoreCase))
+        {
+            if (title.Equals(_pendingTitle, StringComparison.OrdinalIgnoreCase)) _titleHits++;
+            else { _pendingTitle = title; _titleHits = 1; }
+            moved = _titleHits >= 2;
+        }
+        else if (title.Length >= 2)
+        {
+            _pendingTitle = "";
+            _titleHits = 0;
         }
 
         bool noOverlap = _channelNames.Count > 0 && names.Count > 0 && !names.Any(_channelNames.Contains);
-        bool quiet = noOverlap && unread == 0;
+        bool quiet = (moved || noOverlap) && unread == 0;
 
         if (_channelReady && !quiet)
         {
@@ -286,22 +322,26 @@ sealed class VentWatch : IDisposable
             {
                 _channelMiss.Remove(name);
                 if (_channelNames.Contains(name)) continue;
+                if (_nameHash.TryGetValue(name, out int hash) && _startupUnread.Remove(hash)) continue;
                 if (Recent(name, "joined")) continue;
                 AddNotice($"{name} joined your channel", name, "joined");
             }
-            if (unread == 0)
+            foreach (var name in _channelNames.ToList())
             {
-                foreach (var name in _channelNames.ToList())
+                if (names.Contains(name)) continue;
+                if (_nameHash.TryGetValue(name, out int oldHash) && currentHashes.Contains(oldHash))
                 {
-                    if (names.Contains(name)) continue;
-                    int misses = _channelMiss.TryGetValue(name, out int seen) ? seen + 1 : 1;
-                    _channelMiss[name] = misses;
-                    if (misses < 2) continue;
                     _channelMiss.Remove(name);
-                    _channelNames.Remove(name);
-                    if (Recent(name, "left")) continue;
-                    AddNotice($"{name} left your channel", name, "left");
+                    continue;
                 }
+                int misses = _channelMiss.TryGetValue(name, out int seen) ? seen + 1 : 1;
+                _channelMiss[name] = misses;
+                if (misses < 2) continue;
+                _channelMiss.Remove(name);
+                _channelNames.Remove(name);
+                _nameHash.Remove(name);
+                if (Recent(name, "left")) continue;
+                AddNotice($"{name} left your channel", name, "left");
             }
         }
 
@@ -309,15 +349,17 @@ sealed class VentWatch : IDisposable
         {
             _channelNames = names;
             _channelMiss.Clear();
+            if (quiet) _startupUnread.Clear();
         }
         else
         {
             foreach (var name in names) _channelNames.Add(name);
         }
-        _channelMyY = roster.MyY;
+        if (title.Length >= 2 && (!moved || _titleHits >= 2)) _channelTitle = title;
+        if (unread == 0) _partialTries = 0;
         _channelSig = sig;
         _channelReady = true;
-        _nextChannelScan = DateTime.UtcNow.AddSeconds(unread > 0 ? 0.4 : 2);
+        _nextChannelScan = DateTime.UtcNow.AddSeconds(unread > 0 ? Math.Min(5, 0.8 * Math.Max(1, _partialTries)) : 2);
     }
 
     void WatchChat(byte[] pixels, int width, int height, int stride, int scanWidth)
@@ -343,7 +385,7 @@ sealed class VentWatch : IDisposable
 
         foreach (var notice in recent.GroupBy(n => n.Key, StringComparer.OrdinalIgnoreCase).Select(g => g.Last()))
         {
-            if (_notices.Any(n => n.FromChat && n.Key.Equals(notice.Key, StringComparison.OrdinalIgnoreCase)))
+            if (_notices.Any(n => n.FromChat && (n.Key.Equals(notice.Key, StringComparison.OrdinalIgnoreCase) || n.Text.Equals(notice.Text, StringComparison.OrdinalIgnoreCase))))
                 continue;
             _notices.RemoveAll(n => !n.FromChat && n.Name.Equals(notice.Name, StringComparison.OrdinalIgnoreCase) && n.Verb == notice.Verb);
             _notices.Add(notice);
@@ -455,6 +497,15 @@ sealed class VentWatch : IDisposable
             n.Verb == verb &&
             n.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
 
+    static string TitleKey(string title) => new(title.Where(char.IsLetterOrDigit).ToArray());
+
+    string ReadChannelTitle(byte[] pixels, int width, int stride, int scanWidth, SpeakerScan.Roster roster)
+    {
+        int x = roster.People.Length == 0 ? 40 : roster.People.Min(p => p.X);
+        var dot = new SpeakerScan.Dot(Math.Max(0, x - 16), Math.Max(16, roster.ChannelTop - 22), 11, 11, false);
+        return ReadName(pixels, width, stride, dot, scanWidth);
+    }
+
     string NameOf(byte[] pixels, int width, int stride, int scanWidth, SpeakerScan.Dot dot)
     {
         var raw = ReadName(pixels, width, stride, dot, scanWidth);
@@ -502,9 +553,14 @@ sealed class VentWatch : IDisposable
     {
         _channelNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         _channelMiss.Clear();
+        _nameHash.Clear();
+        _startupUnread.Clear();
         _channelSig = "";
         _channelReady = false;
-        _channelMyY = 0;
+        _channelTitle = "";
+        _pendingTitle = "";
+        _titleHits = 0;
+        _partialTries = 0;
     }
 
     void Set(WatchPhase phase, string detail, string[] names)
@@ -828,6 +884,7 @@ sealed class VentWatch : IDisposable
 
     void ReleaseDevice()
     {
+        if (_winrtDevice is IDisposable winrt) winrt.Dispose();
         _winrtDevice = null;
         _context?.Dispose();
         _context = null;

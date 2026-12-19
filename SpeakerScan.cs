@@ -45,7 +45,8 @@ static class SpeakerScan
         while (end + 1 < column.Count && column[end + 1].Y - column[end].Y <= limit) end++;
 
         int listBottom = height - Math.Max(36, height / 14);
-        bool clipped = column[start].Y < 110 || column[end].Y > listBottom - 20;
+        int chrome = Math.Max(80, height / 10);
+        bool clipped = column[start].Y < chrome || column[end].Y > listBottom - pitch;
         return new(true, column[me].Y, column.ToArray(), column[start].Y - 8, column[end].Y + 8, clipped);
     }
 
