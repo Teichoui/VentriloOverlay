@@ -212,7 +212,8 @@ sealed class VentWatch : IDisposable
         }
         _blackFrames = 0;
 
-        var roster = SpeakerScan.ReadRoster(pixels, width, height, stride, scanWidth);
+        int dpi = (int)GetDpiForWindow(hwnd);
+        var roster = SpeakerScan.ReadRoster(pixels, width, height, stride, scanWidth, dpi);
         if (roster.FoundMe)
         {
             var sig = ChannelSignature(pixels, width, stride, scanWidth, roster);
@@ -330,6 +331,21 @@ sealed class VentWatch : IDisposable
         bool geometryChanged = _channelScanWidth > 0 && _channelScanWidth != scanWidth;
         bool noOverlap = _channelNames.Count > 0 && names.Count > 0 && !names.Any(_channelNames.Contains);
         bool quiet = (moved || noOverlap) && unread == 0;
+        bool sameChannel = title.Length >= 2 && _channelTitle.Length >= 2 && title.Equals(_channelTitle, StringComparison.OrdinalIgnoreCase);
+        int unexplainedUnread = 0;
+        foreach (int hash in unreadHashes)
+        {
+            bool known = false;
+            foreach (var member in _channelNames)
+            {
+                if (_nameHash.TryGetValue(member, out int saved) && saved == hash)
+                {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) unexplainedUnread++;
+        }
 
         if (_channelReady && !quiet)
         {
@@ -349,7 +365,7 @@ sealed class VentWatch : IDisposable
                     _channelMiss.Remove(name);
                     continue;
                 }
-                if (unread > 0 || geometryChanged)
+                if ((sameChannel ? unexplainedUnread > 0 : unread > 0) || geometryChanged)
                 {
                     _channelMiss.Remove(name);
                     continue;
@@ -377,6 +393,8 @@ sealed class VentWatch : IDisposable
         }
         if (title.Length >= 2 && (_channelTitle.Length == 0 || moved || title.Equals(_channelTitle, StringComparison.OrdinalIgnoreCase)))
             _channelTitle = title;
+        foreach (var stale in _nameHash.Keys.Where(name => !_channelNames.Contains(name)).ToList())
+            _nameHash.Remove(stale);
         _channelScanWidth = scanWidth;
         if (unread == 0) _partialTries = 0;
         _channelSig = sig;
@@ -1027,6 +1045,7 @@ sealed class VentWatch : IDisposable
     }
 
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("d3d11.dll", ExactSpelling = true)]
     static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);
