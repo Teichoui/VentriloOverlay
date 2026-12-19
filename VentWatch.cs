@@ -331,6 +331,7 @@ sealed class VentWatch : IDisposable
         bool geometryChanged = _channelScanWidth > 0 && _channelScanWidth != scanWidth;
         bool noOverlap = _channelNames.Count > 0 && names.Count > 0 && !names.Any(_channelNames.Contains);
         bool quiet = (moved || noOverlap) && unread == 0;
+        bool sameChannel = title.Length >= 2 && _channelTitle.Length >= 2 && title.Equals(_channelTitle, StringComparison.OrdinalIgnoreCase);
         int unexplainedUnread = 0;
         foreach (int hash in unreadHashes)
         {
@@ -364,7 +365,7 @@ sealed class VentWatch : IDisposable
                     _channelMiss.Remove(name);
                     continue;
                 }
-                if (unexplainedUnread > 0 || geometryChanged)
+                if ((sameChannel ? unexplainedUnread > 0 : unread > 0) || geometryChanged)
                 {
                     _channelMiss.Remove(name);
                     continue;
