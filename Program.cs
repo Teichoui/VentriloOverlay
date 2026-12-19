@@ -317,6 +317,12 @@ sealed class OverlayForm : Form
         }
     }
 
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        ApplySnap(_shown);
+    }
+
     void RefreshFromWatch()
     {
         _pulse = (_pulse + 1) % 20;
