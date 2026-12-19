@@ -9,48 +9,33 @@ static class SpeakerScan
 
     public static List<Dot> FindSpeakingDots(byte[] bgra, int width, int height, int stride, int scanWidth)
     {
-        scanWidth = Math.Clamp(scanWidth, 1, width);
-        int bottom = height - Math.Max(36, height / 14);
-        var visited = new byte[width * height];
-        var dots = new List<Dot>();
+        return SpeakingOnly(FindAllDots(bgra, width, height, stride, scanWidth), height);
+    }
 
-        for (int y = 0; y < bottom; y++)
-        {
-            int row = y * stride;
-            for (int x = 0; x < scanWidth; x++)
-            {
-                int vi = y * width + x;
-                if (visited[vi] != 0) continue;
-                int i = row + x * 4;
-                bool green = IsSpeakingGreen(bgra[i], bgra[i + 1], bgra[i + 2]);
-                bool gray = !green && IsIdleGray(bgra[i], bgra[i + 1], bgra[i + 2]);
-                if (!green && !gray) continue;
+    static byte[] _visit = [];
 
-                if (!TryBlob(bgra, width, height, stride, scanWidth, bottom, visited, x, y, green, out var dot))
-                    continue;
-                dots.Add(dot);
-                if (dots.Count > 400) return SpeakingOnly(dots, height);
-            }
-        }
-
-        return SpeakingOnly(dots, height);
+    static byte[] VisitBuffer(int length)
+    {
+        if (_visit.Length < length) _visit = new byte[length];
+        else Array.Clear(_visit, 0, length);
+        return _visit;
     }
 
     /// <summary>
     /// Speaking dots for users in the same channel as the local user (the row with the You badge).
     /// FoundMe is false when that badge is scrolled off the list.
     /// </summary>
-    public readonly record struct Roster(bool FoundMe, int MyY, Dot[] People, int ChannelTop, int ChannelBottom);
+    public readonly record struct Roster(bool FoundMe, int MyY, Dot[] People, int ChannelTop, int ChannelBottom, bool Clipped);
 
     public static Roster ReadRoster(byte[] bgra, int width, int height, int stride, int scanWidth)
     {
         var dots = FindAllDots(bgra, width, height, stride, scanWidth);
         if (!TryFindMyRow(bgra, width, height, stride, scanWidth, dots, out int myY, out int myX))
-            return new(false, 0, [], 0, 0);
+            return new(false, 0, [], 0, 0, false);
 
         var column = dots.Where(d => Math.Abs(d.X - myX) <= 12).OrderBy(d => d.Y).ToList();
         int me = column.FindIndex(d => Math.Abs(d.Y - myY) <= 18);
-        if (me < 0) return new(false, 0, [], 0, 0);
+        if (me < 0) return new(false, 0, [], 0, 0, false);
 
         int pitch = RowPitch(column);
         int limit = Math.Min((int)(pitch * 1.5), 42);
@@ -59,7 +44,9 @@ static class SpeakerScan
         int end = me;
         while (end + 1 < column.Count && column[end + 1].Y - column[end].Y <= limit) end++;
 
-        return new(true, column[me].Y, column.ToArray(), column[start].Y - 8, column[end].Y + 8);
+        int listBottom = height - Math.Max(36, height / 14);
+        bool clipped = column[start].Y < 110 || column[end].Y > listBottom - 20;
+        return new(true, column[me].Y, column.ToArray(), column[start].Y - 8, column[end].Y + 8, clipped);
     }
 
     public static bool TryCurrentChannelSpeakers(
@@ -83,7 +70,7 @@ static class SpeakerScan
     {
         scanWidth = Math.Clamp(scanWidth, 1, width);
         int bottom = height - Math.Max(36, height / 14);
-        var visited = new byte[width * height];
+        var visited = VisitBuffer(width * height);
         var dots = new List<Dot>();
         for (int y = 0; y < bottom; y++)
         {
@@ -127,7 +114,7 @@ static class SpeakerScan
         rowY = 0;
         rowX = 0;
         int bottom = height - Math.Max(36, height / 14);
-        var visited = new byte[width * height];
+        var visited = VisitBuffer(width * height);
         int bestY = -1;
         int bestX = -1;
         int bestWidth = 0;
